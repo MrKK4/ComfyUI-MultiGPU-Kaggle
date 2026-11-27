@@ -877,34 +877,6 @@ class UNETLoaderH3TensorParallel:
         return (model,)
 
 
-class HyperFlowLoaderTensorParallel:
-    """HyperFlow H3 Flash int8 (VideoRebirthAI) on both GPUs: the ComfyUI-HyperFlow-Flash pack's own loader builds the
-    model (two-time embedder, low-rank modules, step schedule), then its blocks run tensor parallel, sharded straight
-    from the checkpoint file (dense int8 blocks as H3, low-rank blocks as fp16 factors)."""
-    @classmethod
-    def INPUT_TYPES(s):
-        return {"required": {"unet_name": ([n for n in folder_paths.get_filename_list("diffusion_models")
-                                            if n.endswith(".safetensors")],)}}
-
-    RETURN_TYPES = ("MODEL",)
-    FUNCTION = "load"
-    CATEGORY = "multigpu"
-
-    def load(self, unet_name):
-        import nodes
-        if torch.cuda.device_count() < 2:
-            raise RuntimeError("HyperFlow tensor parallel needs two CUDA devices")
-        loader = nodes.NODE_CLASS_MAPPINGS.get("HyperFlowLoader")
-        if loader is None:
-            raise RuntimeError("HyperFlow tensor parallel needs the ComfyUI-HyperFlow-Flash node pack (HyperFlow Loader)")
-        path = os.path.realpath(folder_paths.get_full_path_or_raise("diffusion_models", unet_name))
-        model = loader().load(unet_name)[0]
-        if not supports(model.model.diffusion_model):
-            raise ValueError("HyperFlowLoaderTensorParallel only supports HyperFlow H3 int8 safetensors")
-        attach(model, path, path)
-        return (model,)
-
-
 def _active_bundle():
     active = [tp for tp in _INSTANCES.values() if getattr(tp, 'shards', None) is not None]
     if len(active) > 1:
@@ -990,6 +962,11 @@ def attach(model, source, key):
     """Runs the blocks of `model` (a ModelPatcher) on both GPUs; shards come from `source` (checkpoint path or
     tp_source.ModelWeights) and are cached under `key`."""
     dm = model.model.diffusion_model
+    init = getattr(model, "cached_patcher_init", None)
+    if not isinstance(source, str) and type(dm).__name__ == "HyperFlowModel" and init and init[1] \
+            and str(init[1][0]).endswith(".safetensors"):
+        # ComfyUI-HyperFlow-Flash records its checkpoint; the low-rank blocks are sharded from that file
+        source = os.path.realpath(init[1][0])
     # the Comfy compiler records one device's allocations per forward; TP allocates on two.
     # ponytail: process-wide, Split in the same session runs without the compiler
     comfy.cli_args.args.disable_comfy_compiler = True
