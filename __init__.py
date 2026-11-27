@@ -23,7 +23,7 @@ from .ltx_vae_lowmem import patch_ltx_vae_lowmem
 from .ltx_block_capture import install_block_capture
 from .ltx_te_diag import install_te_diag
 from .ltx_tensor_parallel import UNETLoaderLTXTensorParallel
-from .h3_tensor_parallel import UNETLoaderH3TensorParallel
+from .h3_tensor_parallel import UNETLoaderH3TensorParallel, HyperFlowLoaderTensorParallel
 from .h3_bundle_evict import TPEvictH3Image, TPEvictH3Latent
 from .krea2_tensor_parallel import UNETLoaderKrea2TensorParallel
 from .qwen21_tensor_parallel import UNETLoaderQwen21TensorParallel
@@ -834,6 +834,7 @@ register_and_count(["PuLID_ComfyUI", "pulid_comfyui"], pulid_nodes)
 register_and_count(["ComfyUI-WanVideoWrapper", "comfyui-wanvideowrapper"], _load_wanvideo_nodes)
 
 NODE_CLASS_MAPPINGS["UNETLoaderH3TensorParallel"] = UNETLoaderH3TensorParallel
+NODE_CLASS_MAPPINGS["HyperFlowLoaderTensorParallel"] = HyperFlowLoaderTensorParallel
 NODE_CLASS_MAPPINGS["TPEvictH3Image"] = TPEvictH3Image
 NODE_CLASS_MAPPINGS["TPEvictH3Latent"] = TPEvictH3Latent
 NODE_CLASS_MAPPINGS["VAEDecodeH3DualGPU"] = VAEDecodeH3DualGPU

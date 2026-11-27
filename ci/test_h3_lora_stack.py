@@ -16,7 +16,7 @@ class Adapter:
 
 ns = {'torch': torch, 'comfy': types.SimpleNamespace(weight_adapter=types.SimpleNamespace(LoRAAdapter=Adapter))}
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
-                              and n.name in ('_rows', '_lora_factors', '_shard_lora', '_lora')], type_ignores=[]), 'h3-lora', 'exec'), ns)
+                              and n.name in ('_rows', '_bounds', '_pick', '_lora_factors', '_shard_lora', '_lora')], type_ignores=[]), 'h3-lora', 'exec'), ns)
 
 
 class StackTests(unittest.TestCase):

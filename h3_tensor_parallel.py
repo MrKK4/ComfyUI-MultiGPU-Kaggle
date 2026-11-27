@@ -327,6 +327,35 @@ def _rows(t, chunk, part, rank):
     return torch.cat([t[j * chunk + rank * part: j * chunk + (rank + 1) * part] for j in range(t.shape[0] // chunk)])
 
 
+def _bounds(width, group=256):
+    """[(lo, hi)] of each rank along a split width: about half each, cut on a 256 convrot rotation group, because the
+    row-parallel int8 kernels rotate their input in whole groups. H3 halves exactly; H3-Tiny 14B (ffn 9984 = 39 groups)
+    splits 5120 / 4864. Widths that are not whole groups (LoRA-only tests) are halved."""
+    cut = -(-width // group // 2) * group if width % group == 0 else width // 2
+    return ((0, cut), (cut, width))
+
+
+def _pick(t, chunk, rank):
+    """Rows of `rank` (per _bounds) of every consecutive `chunk`-row group (q|k|v or gate|up), concatenated."""
+    lo, hi = _bounds(chunk)[rank]
+    return torch.cat([t[j * chunk + lo: j * chunk + hi] for j in range(t.shape[0] // chunk)])
+
+
+class _LowRank(tuple):
+    """A low-rank (HyperFlow) block linear as fp16 factors: (down, up), or for split q/k/v (stacked downs, up_q, up_k,
+    up_v). Sharded like the dense weight it replaces; a tuple, so the byte counters and memdump see its tensors."""
+
+
+def _fp16(t, name):
+    t = t.to(torch.float16)
+    if not torch.isfinite(t).all():   # bf16 factors beyond fp16 range: the T4 path computes in fp16
+        raise ValueError(f"{name}: bf16 values outside the fp16 range; this low-rank checkpoint cannot run on the T4 path")
+    return t
+
+
+LINEARS = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+
+
 def _load_shards(path, n_blocks):
     with _bundle_lock(path):   # a job that starts during the startup preload waits for it instead of loading twice
         return _load_shards_locked(path, n_blocks)
@@ -343,12 +372,17 @@ def _load_shards_locked(path, n_blocks):
     logger.info('[MultiGPU TP] loading shard blocks per rank: %s of %d', todo, n_blocks)
     with open_weights(path) as f:   # checkpoint path, or tp_source.ModelWeights of a loaded model
         layers = json.loads(f.metadata()["_quantization_metadata"])["layers"]
+        keys = set(f.keys())
+        # HyperFlow replaces some blocks' linears by low-rank factors; the first fully dense block is the reference
+        ref = next((i for i in range(n_blocks) if all(f"blocks.{i}.{k}.weight" in keys for k in LINEARS)), None)
+        if ref is None:
+            raise ValueError("tensor parallel needs at least one dense int8 block")
         need = 0
-        for k in ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"):
-            conf = layers.get(f"blocks.0.{k}", {})
+        for k in LINEARS:
+            conf = layers.get(f"blocks.{ref}.{k}", {})
             if conf.get("format") != "int8_tensorwise" or not conf.get("convrot"):
-                raise ValueError(f"tensor parallel needs the int8 convrot checkpoint; blocks.0.{k} is {conf}")
-            need += f.get_slice(f"blocks.0.{k}.weight").get_shape()[0] * f.get_slice(f"blocks.0.{k}.weight").get_shape()[1]
+                raise ValueError(f"tensor parallel needs the int8 convrot checkpoint; blocks.{ref}.{k} is {conf}")
+            need += f.get_slice(f"blocks.{ref}.{k}.weight").get_shape()[0] * f.get_slice(f"blocks.{ref}.{k}.weight").get_shape()[1]
         for rank, count in enumerate(todo):
             if count:
                 comfy.model_management.free_memory(int(need * count / 2 * 1.08) + (2 << 30), DEVICES[rank])
@@ -361,32 +395,60 @@ def _load_shards_locked(path, n_blocks):
                 continue
             p = f"blocks.{i}."
             g = lambda k: f.get_tensor(p + k)
+            shape = lambda k: f.get_slice(p + k).get_shape()
             # One rank of a checkpoint file: read only that rank's rows of the column-parallel weights (half the bytes).
             one = missing[0] if len(missing) == 1 and isinstance(path, str) else None
-            inner, ffn = f.get_slice(p + "attn.qkv_proj.weight").get_shape()[0] // 3, f.get_slice(p + "mlp.fc1.weight").get_shape()[0] // 2
+            dense = {k: p + k + ".weight" in keys for k in LINEARS}
+            if not all(dense.values()) and p + "attn.q_proj.down.weight" not in keys and not dense["attn.qkv_proj"]:
+                raise ValueError(f"blocks.{i}: unknown linear layout (low-rank blocks need the checkpoint file as the source)")
+            inner = shape("attn.qkv_proj.weight")[0] // 3 if dense["attn.qkv_proj"] else shape("attn.q_proj.up.weight")[0]
+            ffn = (shape("mlp.fc1.weight") if dense["mlp.fc1"] else shape("mlp.fc1.up.weight"))[0] // 2
+            if inner % 256 or ffn % 256:
+                raise ValueError(f"blocks.{i}: widths {inner} / {ffn} are not whole 256 rotation groups")
+            ib, fb = _bounds(inner), _bounds(ffn)
+            chunks = {"attn.qkv_proj": inner, "mlp.fc1": ffn}   # column-parallel; the others split their input columns
 
             def col(k, chunk):
                 if one is None:
                     return g(k)
-                s, part = f.get_slice(p + k), chunk // 2
-                return torch.cat([s[j * chunk + one * part: j * chunk + (one + 1) * part] for j in range(s.get_shape()[0] // chunk)])
+                s, (lo, hi) = f.get_slice(p + k), _bounds(chunk)[one]
+                return torch.cat([s[j * chunk + lo: j * chunk + hi] for j in range(s.get_shape()[0] // chunk)])
 
             def mine(t, chunk, rank):   # rows of `rank`: already cut when read sliced
-                return t if one is not None else _rows(t, chunk, chunk // 2, rank)
-            qkv, qkv_s, out, out_s = col("attn.qkv_proj.weight", inner), col("attn.qkv_proj.weight_scale", inner), g("attn.out_proj.weight"), g("attn.out_proj.weight_scale")
-            fc1, fc1_s, fc2, fc2_s = col("mlp.fc1.weight", ffn), col("mlp.fc1.weight_scale", ffn), g("mlp.fc2.weight"), g("mlp.fc2.weight_scale")
+                return t if one is not None else _pick(t, chunk, rank)
+            raw = {}
+            for k in LINEARS:
+                if dense[k]:
+                    c = chunks.get(k)
+                    raw[k] = (col(k + ".weight", c), col(k + ".weight_scale", c)) if c else (g(k + ".weight"), g(k + ".weight_scale"))
+                else:   # low-rank factors are small: read whole, cut per rank below
+                    parts = ("attn.q_proj", "attn.k_proj", "attn.v_proj") if k == "attn.qkv_proj" else (k,)
+                    raw[k] = [(_fp16(g(q + ".down.weight"), p + q), _fp16(g(q + ".up.weight"), p + q)) for q in parts]
+
+            def shard(k, rank, dev):
+                cut = (ib if k in ("attn.qkv_proj", "attn.out_proj") else fb)[rank]
+                if dense[k]:
+                    w, s = raw[k]
+                    if k in chunks:
+                        return (mine(w, chunks[k], rank).to(dev), mine(s, chunks[k], rank).to(dev))
+                    return (w[:, cut[0]:cut[1]].contiguous().to(dev), s.to(dev))
+                if k == "attn.qkv_proj":   # downs stacked into one matmul, each up cut to this rank's heads
+                    return _LowRank((torch.cat([d for d, _ in raw[k]]).to(dev),)
+                                    + tuple(u[cut[0]:cut[1]].contiguous().to(dev) for _, u in raw[k]))
+                d, u = raw[k][0]
+                if k == "mlp.fc1":         # gate|up rows of this rank
+                    return _LowRank((d.to(dev), _pick(u, ffn, rank).contiguous().to(dev)))
+                return _LowRank((d[:, cut[0]:cut[1]].contiguous().to(dev), u.to(dev)))   # row-parallel: input columns
             small = {n: g(k).float() for n, k in (("norm1", "norm1.weight"), ("norm2", "norm2.weight"))}
             qn, kn = g("attn.q_norm.weight"), g("attn.k_norm.weight")
             for rank in missing:
                 dev = DEVICES[rank]
                 with torch.cuda.device(dev):
-                    half_i, half_f = inner // 2, ffn // 2
+                    width = ib[rank][1] - ib[rank][0]
                     shards[rank][i] = {
-                        "heads": half_i // HEAD, "inner": half_i,
-                        "qkv": (mine(qkv, inner, rank).to(dev), mine(qkv_s, inner, rank).to(dev)),
-                        "out": (out[:, rank * half_i:(rank + 1) * half_i].contiguous().to(dev), out_s.to(dev)),
-                        "fc1": (mine(fc1, ffn, rank).to(dev), mine(fc1_s, ffn, rank).to(dev)),
-                        "fc2": (fc2[:, rank * half_f:(rank + 1) * half_f].contiguous().to(dev), fc2_s.to(dev)),
+                        "heads": width // HEAD, "inner": width,
+                        "qkv": shard("attn.qkv_proj", rank, dev), "out": shard("attn.out_proj", rank, dev),
+                        "fc1": shard("mlp.fc1", rank, dev), "fc2": shard("mlp.fc2", rank, dev),
                         "norm1": small["norm1"].to(dev), "norm2": small["norm2"].to(dev),
                         "qn": qn.to(dev), "kn": kn.to(dev),
                     }
@@ -399,6 +461,14 @@ def _load_shards_locked(path, n_blocks):
 
 
 def _lin(x, w, act=None):
+    if isinstance(w, _LowRank):   # fp16 matmuls; same 1/S-scaled spaces as the int8 path
+        if act == "swiglu":
+            gate, up = x.chunk(2, dim=-1)
+            x = torch.nn.functional.silu(gate).mul_(up)
+        z = torch.nn.functional.linear(x, w[0])
+        if len(w) == 2:
+            return torch.nn.functional.linear(z, w[1])
+        return torch.cat([torch.nn.functional.linear(zp, u) for zp, u in zip(z.split([u.shape[1] for u in w[1:]], -1), w[1:])], -1)
     return ck_cuda.int8_linear(x, w[0], w[1], convrot=True, convrot_groupsize=256, input_act=act)
 
 
@@ -422,14 +492,13 @@ def _lora_factors(entries):
 
 
 def _shard_lora(name, down, up, rank):
+    # same cuts as the base shards (_bounds), so LoRA side paths line up with them
     if name == "attn.qkv_proj":
-        inner = up.shape[0] // 3
-        return down, _rows(up, inner, inner // 2, rank)
+        return down, _pick(up, up.shape[0] // 3, rank)
     if name == "mlp.fc1":
-        ffn = up.shape[0] // 2
-        return down, _rows(up, ffn, ffn // 2, rank)
-    half = down.shape[1] // 2  # out_proj / fc2 are row-parallel: each rank holds half the input columns
-    return down[:, rank * half:(rank + 1) * half], up
+        return down, _pick(up, up.shape[0] // 2, rank)
+    lo, hi = _bounds(down.shape[1])[rank]  # out_proj / fc2 are row-parallel: each rank holds its input columns
+    return down[:, lo:hi], up
 
 
 def _lora(x, pair):
@@ -801,6 +870,34 @@ class UNETLoaderH3TensorParallel:
         model = comfy.sd.load_diffusion_model(path)
         if not supports(model.model.diffusion_model):
             raise ValueError("UNETLoaderH3TensorParallel only supports MiniMax H3 checkpoints")
+        attach(model, path, path)
+        return (model,)
+
+
+class HyperFlowLoaderTensorParallel:
+    """HyperFlow H3 Flash int8 (VideoRebirthAI) on both GPUs: the ComfyUI-HyperFlow-Flash pack's own loader builds the
+    model (two-time embedder, low-rank modules, step schedule), then its blocks run tensor parallel, sharded straight
+    from the checkpoint file (dense int8 blocks as H3, low-rank blocks as fp16 factors)."""
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {"unet_name": ([n for n in folder_paths.get_filename_list("diffusion_models")
+                                            if n.endswith(".safetensors")],)}}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "load"
+    CATEGORY = "multigpu"
+
+    def load(self, unet_name):
+        import nodes
+        if torch.cuda.device_count() < 2:
+            raise RuntimeError("HyperFlow tensor parallel needs two CUDA devices")
+        loader = nodes.NODE_CLASS_MAPPINGS.get("HyperFlowLoader")
+        if loader is None:
+            raise RuntimeError("HyperFlow tensor parallel needs the ComfyUI-HyperFlow-Flash node pack (HyperFlow Loader)")
+        path = os.path.realpath(folder_paths.get_full_path_or_raise("diffusion_models", unet_name))
+        model = loader().load(unet_name)[0]
+        if not supports(model.model.diffusion_model):
+            raise ValueError("HyperFlowLoaderTensorParallel only supports HyperFlow H3 int8 safetensors")
         attach(model, path, path)
         return (model,)
 
