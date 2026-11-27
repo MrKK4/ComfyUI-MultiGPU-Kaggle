@@ -571,8 +571,11 @@ class H3TensorParallel:
         blk = self.blocks[0]
         self.eps1, self.eps2 = blk.norm1.eps, blk.norm2.eps
         self.qk_eps = blk.attn.q_norm.eps
-        requested_reference_check = os.environ.get("MMH3_TP_CHECK", "0") == "1"
-        self.checked = not requested_reference_check
+        # MMH3_TP_CHECK=1: compare block 0 of the first forward with the original block; "all": every block of it
+        # (HyperFlow: block 0 is dense, the low-rank blocks come later)
+        check = os.environ.get("MMH3_TP_CHECK", "0")
+        self.checked = check not in ("1", "all")
+        self.check_all = check == "all"
         self.prefetch_oom_n = float("inf")
         self.lora, self.lora_sig = None, ()
         self.lora_entries = {}
@@ -788,8 +791,8 @@ class H3TensorParallel:
             st["pre"] = (nxt, nmods[0], nmods[1], nqkv)
 
         if ref is not None:
-            self.checked = True
-            rel = float((x0 - ref).norm() / ref.norm())
+            self.checked = not self.check_all or i == len(self.blocks) - 1
+            rel =float((x0 - ref).norm() / ref.norm())
             drift = float((x0 - x1.to(d0)).abs().max())
             logger.info(f"[MultiGPU TP] block {i} check: rel err vs single-GPU {rel:.2e}, replica drift {drift:.2e}")
             logger.info(f"[TP-CHECK] block{i} rel_err={rel:.3e} drift={drift:.3e} finite={bool(torch.isfinite(x0).all())}")
