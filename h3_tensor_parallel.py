@@ -1003,3 +1003,40 @@ def attach(model, source, key):
         model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "mmh3_tp",
                                    lambda executor, *a, **k: _prepare_sampling(tp, executor, *a, **k))
     return tp
+
+
+def _rss_gib():
+    try:
+        st = dict(l.split(":", 1) for l in open("/proc/self/status"))
+        return "RssAnon %.1f RssFile %.1f GiB" % tuple(int(st[k].split()[0]) / 2**20 for k in ("RssAnon", "RssFile"))
+    except Exception:
+        return "rss n/a"
+
+
+def install_free_before_unet_load():
+    """Reading a big diffusion-model file (HyperFlow peaks ~12 GB of host RAM while it loads) next to the text
+    encoder that the same prompt just used ran Kaggle's 30 GB out on a reload. ComfyUI's idle models (that encoder)
+    are unloaded first; the H3 shards are not ComfyUI models and stay. MMH3_FREE_BEFORE_UNET=0 turns it off."""
+    import comfy.utils
+    if os.environ.get("MMH3_FREE_BEFORE_UNET", "1") == "0" or getattr(comfy.utils.load_torch_file, "_mmh3_free", False):
+        return
+    original = comfy.utils.load_torch_file
+    roots = [os.path.realpath(p) for p in folder_paths.get_folder_paths("diffusion_models")]
+
+    def load_torch_file(ckpt, *args, **kwargs):
+        try:
+            big = os.path.getsize(ckpt) > 8 << 30 and any(os.path.realpath(ckpt).startswith(r) for r in roots)
+        except (OSError, TypeError):
+            big = False
+        if big:
+            before = _rss_gib()
+            comfy.model_management.unload_all_models()
+            comfy.model_management.cleanup_models_gc()
+            comfy.model_management.soft_empty_cache()
+            logger.info("[MultiGPU TP] freed idle models before reading %s: %s -> %s", os.path.basename(ckpt), before, _rss_gib())
+        return original(ckpt, *args, **kwargs)
+    load_torch_file._mmh3_free = True
+    comfy.utils.load_torch_file = load_torch_file
+
+
+install_free_before_unet_load()
