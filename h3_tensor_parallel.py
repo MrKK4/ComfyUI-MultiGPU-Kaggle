@@ -13,6 +13,7 @@ Numerics follow h3_mixed_precision: fp32 residual, fp16 block compute, fc2 / out
 1/S-scaled input rescaled in fp32.
 """
 import json
+import inspect
 import math
 import logging
 import os
@@ -824,9 +825,32 @@ def install_auto_evict():
     _EVICT_INSTALLED = True
     mm = comfy.model_management
 
+    # ComfyUI never unloads dynamic models for another dynamic load (weights stream on demand) and only guarantees
+    # load_models_gpu's minimum_memory_required; without this cap a dynamic text encoder's full-size request (~11 GiB)
+    # evicted ~40 H3 blocks every run (~40 s reload at the next sampling).
+    floors = []   # minimum_memory_required of the load_models_gpu call in progress
+    original_load = mm.load_models_gpu
+    load_sig = inspect.signature(original_load)
+    def load_models_gpu(*args, **kwargs):
+        bound = load_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        reserved, floor = mm.extra_reserved_memory(), mm.minimum_inference_memory()
+        minimum = bound.arguments.get('minimum_memory_required')
+        floors.append(max(floor, (bound.arguments.get('memory_required') or 0) + reserved) if minimum is None
+                      else max(floor, minimum + reserved))
+        try:
+            return original_load(*args, **kwargs)
+        finally:
+            floors.pop()
+    mm.load_models_gpu = load_models_gpu
+
     original_free = mm.free_memory
     def free_memory(memory_required, device, *args, **kwargs):
         result = original_free(memory_required, device, *args, **kwargs)
+        for_dynamic = kwargs.get('for_dynamic', args[1] if len(args) > 1 else False)
+        if for_dynamic and floors and memory_required > floors[-1]:
+            logger.info('[TP-BUNDLE-AUTO] dynamic load: request %.2fGiB capped to %.2fGiB', memory_required / (1 << 30), floors[-1] / (1 << 30))
+            memory_required = floors[-1]
         target_device = torch.device(device) if device is not None else None
         if target_device is None or target_device.type != 'cuda':
             return result
