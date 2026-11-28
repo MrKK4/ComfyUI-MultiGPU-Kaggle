@@ -18,6 +18,7 @@ import logging
 import os
 import time
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from collections import defaultdict
 
@@ -562,6 +563,19 @@ class H3TensorParallel:
         for d in DEVICES:
             with torch.cuda.device(d):
                 torch.cuda.empty_cache()
+
+    # Weak: a strong reference kept the previous model's blocks (16 GB for HyperFlow) alive in host RAM while
+    # ComfyUI re-ran its loader after a RAM-cache eviction, and Kaggle's 30 GB ran out.
+    @property
+    def blocks(self):
+        blocks = self._blocks()
+        if blocks is None:
+            raise RuntimeError('[MultiGPU TP] the H3 model these shards belong to was unloaded; load it again')
+        return blocks
+
+    @blocks.setter
+    def blocks(self, blocks):
+        self._blocks = weakref.ref(blocks)
 
     def __init__(self, path, diffusion_model):
         self.path = path
