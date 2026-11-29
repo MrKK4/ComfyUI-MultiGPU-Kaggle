@@ -17,6 +17,23 @@ import torch
 logger = logging.getLogger("MultiGPU")
 
 S = 64.0
+# Unsharded blocks (Fun ControlNet control blocks run whole on one GPU next to the TP shards) take their QKV and MLP
+# in row chunks: every op there is per token (int8 activations are quantized per row), so the result is the same
+# and the peak drops from ~2.5 GB to ~0.6 GB at 17k tokens. TP blocks use their own sharded forward.
+ROW_CHUNK = int(os.environ.get("MMH3_ROW_CHUNK", "4096"))
+
+
+def _rows(fn, x):
+    """fn applied to row chunks of x (tokens on dim 0), written into one output."""
+    if ROW_CHUNK <= 0 or x.shape[0] <= ROW_CHUNK:
+        return fn(x)
+    out = None
+    for i in range(0, x.shape[0], ROW_CHUNK):
+        y = fn(x[i:i + ROW_CHUNK])
+        if out is None:
+            out = y.new_empty((x.shape[0],) + y.shape[1:])
+        out[i:i + y.shape[0]] = y
+    return out
 
 
 def _no_bf16_gpu():
@@ -59,7 +76,7 @@ def patch_minimax_h3_mixed_precision():
 
     def attention_forward(self, x, rope_freqs=None, transformer_options={}):
         s = x.shape[0]
-        q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
+        q, k, v = _rows(self.qkv_proj, x).split(self.heads * self.head_dim, dim=-1)
         v = v.view(s, self.heads, self.head_dim)
         if rope_freqs is not None:
             q = q.view(1, s, self.heads, self.head_dim)
@@ -79,10 +96,13 @@ def patch_minimax_h3_mixed_precision():
         out = optimized_attention(q, k, v, self.heads, mask=None, skip_reshape=True, transformer_options=transformer_options)
         return self.out_proj(out.squeeze(0) * (1.0 / S)).float() * S
 
-    def mlp_forward(self, x):
+    def mlp_rows(self, x):
         a = self.fc1(x)
         a[..., a.shape[-1] // 2:].mul_(1.0 / S)  # swiglu = silu(gate) * up: scaling up scales the output
         return comfy.ops.linear_input_act(self.fc2, a, "swiglu").float() * S
+
+    def mlp_forward(self, x):
+        return _rows(lambda r: mlp_rows(self, r), x) if x.dim() == 2 else mlp_rows(self, x)
 
     def block_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
         attention = self.attn if attention is None else attention
