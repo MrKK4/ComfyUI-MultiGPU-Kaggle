@@ -36,15 +36,16 @@ def patch_comfy_kitchen_turing():
     cutlass_fp16_conv3d = ck_cuda._cutlass_fp16_conv3d
     fp16_linear = ck_cuda.fp16_linear
 
-    def cutlass_fp16_conv3d_guarded(x, weight, bias, residual, stride, config=-1):
+    # pass-through args: kitchen 0.2.43 added out= (fp16_conv3d_out); None makes kitchen use torch's conv
+    def cutlass_fp16_conv3d_guarded(x, *args, **kwargs):
         if _is_pre_ampere(x):
             return None
-        return cutlass_fp16_conv3d(x, weight, bias, residual, stride, config)
+        return cutlass_fp16_conv3d(x, *args, **kwargs)
 
-    def fp16_linear_guarded(x, weight, bias=None, residual=None, residual_scale=None):
+    def fp16_linear_guarded(x, weight, bias=None, residual=None, residual_scale=None, **kwargs):
         if _is_pre_ampere(x):
             return apply_residual(F.linear(x, weight, bias), residual, residual_scale)
-        return fp16_linear(x, weight, bias, residual, residual_scale)
+        return fp16_linear(x, weight, bias, residual, residual_scale, **kwargs)
 
     fp16_linear_guarded._mmh3_turing_fix = True
     ck_cuda._cutlass_fp16_conv3d = cutlass_fp16_conv3d_guarded
