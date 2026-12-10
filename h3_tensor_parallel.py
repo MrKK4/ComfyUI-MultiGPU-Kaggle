@@ -323,9 +323,26 @@ def _per_rank(fn):
     return out
 
 
-def _rows(t, chunk, part, rank):
-    """Rows [rank*part, (rank+1)*part) of every consecutive `chunk`-row group, concatenated."""
-    return torch.cat([t[j * chunk + rank * part: j * chunk + (rank + 1) * part] for j in range(t.shape[0] // chunk)])
+# Heads per GPU (cuda:0:cuda:1). Both even: a GPU's inner width (heads*128) and MLP width (heads*256) stay
+# multiples of the 256-row convrot group. Uneven splits give the faster card more work (cuda:0 measured
+# 671 vs 799 MHz busy, h3.json); the exchanged partial sums keep the full hidden width either way.
+SPLIT = tuple(int(x) for x in os.environ.get("MMH3_TP_SPLIT", "28:28").split(":"))
+if len(SPLIT) != 2 or min(SPLIT) <= 0 or any(h % 2 for h in SPLIT):
+    raise ValueError(f"MMH3_TP_SPLIT must be two positive even head counts, got {SPLIT}")
+
+
+def _part(chunk, rank):
+    """(offset, length) of `rank`'s share of a `chunk`-wide head-major group (inner or ffn width)."""
+    if chunk % sum(SPLIT):
+        raise ValueError(f"MMH3_TP_SPLIT {SPLIT} does not divide width {chunk}")
+    unit = chunk // sum(SPLIT)
+    return (0, SPLIT[0] * unit) if rank == 0 else (SPLIT[0] * unit, SPLIT[1] * unit)
+
+
+def _rows(t, chunk, rank):
+    """`rank`'s rows of every consecutive `chunk`-row group, concatenated."""
+    off, n = _part(chunk, rank)
+    return torch.cat([t[j * chunk + off: j * chunk + off + n] for j in range(t.shape[0] // chunk)])
 
 
 def _load_shards(path, n_blocks):
@@ -352,7 +369,7 @@ def _load_shards_locked(path, n_blocks):
             need += f.get_slice(f"blocks.0.{k}.weight").get_shape()[0] * f.get_slice(f"blocks.0.{k}.weight").get_shape()[1]
         for rank, count in enumerate(todo):
             if count:
-                comfy.model_management.free_memory(int(need * count / 2 * 1.08) + (2 << 30), DEVICES[rank])
+                comfy.model_management.free_memory(int(need * count * SPLIT[rank] / sum(SPLIT) * 1.08) + (2 << 30), DEVICES[rank])
         # Build into separate lists so a failed restore cannot expose half-built ranks through the persistent cache.
         # Only the missing blocks of a rank are read again (after a partial eviction).
         shards = [list(r) if r is not None else [None] * n_blocks for r in (cached or [None, None])]
@@ -369,11 +386,11 @@ def _load_shards_locked(path, n_blocks):
             def col(k, chunk):
                 if one is None:
                     return g(k)
-                s, part = f.get_slice(p + k), chunk // 2
-                return torch.cat([s[j * chunk + one * part: j * chunk + (one + 1) * part] for j in range(s.get_shape()[0] // chunk)])
+                s, (off, n) = f.get_slice(p + k), _part(chunk, one)
+                return torch.cat([s[j * chunk + off: j * chunk + off + n] for j in range(s.get_shape()[0] // chunk)])
 
             def mine(t, chunk, rank):   # rows of `rank`: already cut when read sliced
-                return t if one is not None else _rows(t, chunk, chunk // 2, rank)
+                return t if one is not None else _rows(t, chunk, rank)
             qkv, qkv_s, out, out_s = col("attn.qkv_proj.weight", inner), col("attn.qkv_proj.weight_scale", inner), g("attn.out_proj.weight"), g("attn.out_proj.weight_scale")
             fc1, fc1_s, fc2, fc2_s = col("mlp.fc1.weight", ffn), col("mlp.fc1.weight_scale", ffn), g("mlp.fc2.weight"), g("mlp.fc2.weight_scale")
             small = {n: g(k).float() for n, k in (("norm1", "norm1.weight"), ("norm2", "norm2.weight"))}
@@ -381,13 +398,13 @@ def _load_shards_locked(path, n_blocks):
             for rank in missing:
                 dev = DEVICES[rank]
                 with torch.cuda.device(dev):
-                    half_i, half_f = inner // 2, ffn // 2
+                    (io, il), (fo, fl) = _part(inner, rank), _part(ffn, rank)
                     shards[rank][i] = {
-                        "heads": half_i // HEAD, "inner": half_i,
+                        "heads": il // HEAD, "inner": il,
                         "qkv": (mine(qkv, inner, rank).to(dev), mine(qkv_s, inner, rank).to(dev)),
-                        "out": (out[:, rank * half_i:(rank + 1) * half_i].contiguous().to(dev), out_s.to(dev)),
+                        "out": (out[:, io:io + il].contiguous().to(dev), out_s.to(dev)),
                         "fc1": (mine(fc1, ffn, rank).to(dev), mine(fc1_s, ffn, rank).to(dev)),
-                        "fc2": (fc2[:, rank * half_f:(rank + 1) * half_f].contiguous().to(dev), fc2_s.to(dev)),
+                        "fc2": (fc2[:, fo:fo + fl].contiguous().to(dev), fc2_s.to(dev)),
                         "norm1": small["norm1"].to(dev), "norm2": small["norm2"].to(dev),
                         "qn": qn.to(dev), "kn": kn.to(dev),
                     }
@@ -425,12 +442,12 @@ def _lora_factors(entries):
 def _shard_lora(name, down, up, rank):
     if name == "attn.qkv_proj":
         inner = up.shape[0] // 3
-        return down, _rows(up, inner, inner // 2, rank)
+        return down, _rows(up, inner, rank)
     if name == "mlp.fc1":
         ffn = up.shape[0] // 2
-        return down, _rows(up, ffn, ffn // 2, rank)
-    half = down.shape[1] // 2  # out_proj / fc2 are row-parallel: each rank holds half the input columns
-    return down[:, rank * half:(rank + 1) * half], up
+        return down, _rows(up, ffn, rank)
+    off, n = _part(down.shape[1], rank)  # out_proj / fc2 are row-parallel: each rank holds its input columns
+    return down[:, off:off + n], up
 
 
 def _lora(x, pair):
@@ -690,7 +707,7 @@ class H3TensorParallel:
             own_m.append(_per_rank(attn_then_mlp))
             sent_m.append(self.xchg.send("mlp", shape, (a, b), own_m[j]))
         # Prefetch is optional: leave room for two QKV buffers, chunk work and allocator slack before attempting it.
-        prefetch_need = 2 * n * 3 * sh0["inner"] * 2 + (512 << 20)
+        prefetch_need = 2 * n * 3 * max(sh0["inner"], sh1["inner"]) * 2 + (512 << 20)
         can_prefetch = (not self.lora_entries or self.lora_mode == "resident") and all(
             comfy.model_management.get_free_memory(d) >= prefetch_need for d in DEVICES)
         nxt = i + 1 if QKV_PREFETCH and can_prefetch and i + 1 < len(self.blocks) and ref is None and n < self.prefetch_oom_n else None
