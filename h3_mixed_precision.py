@@ -91,7 +91,7 @@ def patch_minimax_h3_mixed_precision():
         return self.out_proj(out.squeeze(0) * (1.0 / S)).float() * S
 
     def mlp_forward(self, x):
-        a = self.fc1(x)
+        a = self.fc1(x).clamp_(-65504.0, 65504.0)   # fp16 inf -> NaN in swiglu otherwise
         a[..., a.shape[-1] // 2:].mul_(1.0 / S_MLP)  # swiglu = silu(gate) * up: scaling up scales the output
         return comfy.ops.linear_input_act(self.fc2, a, "swiglu").float() * S_MLP
 

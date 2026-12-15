@@ -620,6 +620,7 @@ class H3TensorParallel:
         if "mlp.fc1" in lora:
             a += _lora(h, lora["mlp.fc1"])
         _chk("fc1", [a])
+        a.clamp_(-65504.0, 65504.0)   # an fp16 overflow (inf) here would turn into NaN in swiglu; NaN itself stays visible
         a[..., a.shape[-1] // 2:].mul_(1.0 / S_MLP)
         out = _lin(a, sh["fc2"], act="swiglu")
         if "mlp.fc2" in lora:
