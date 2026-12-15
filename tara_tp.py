@@ -87,13 +87,42 @@ def _patch_augmented(aug):
     orig = aug.attention
 
     def attention(q, k, v, plan):
-        if not _old_gpu(q):
+        if not _old_gpu(q) or not isinstance(plan, aug.LazyPlan):
             return orig(q, k, v, plan)
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-            return orig(q, k, v, plan)
+        return framewise(q, k, v, plan)
 
     aug.attention = attention
+
+
+def framewise(q, k, v, plan):
+    """TARA's bias as one additive key mask per target frame, head dim unchanged.
+
+    The augmented pass (head dim 128 + frames) gave NaN on T4 through the mem-efficient kernel. The bias depends only on
+    the query's frame and the key's row, so each target frame is one SDPA call with a [keys] bias broadcast over its
+    queries (TARA's Kitchen fallback does the same). Works on pruned motion rows: only the target needs a fixed grid."""
+    import torch.nn.functional as F
+    times, sa, sb, ta, tb = plan.rows(q.device)
+    strength, window, falloff, cap = plan.args[3:7]
+    cache = plan.__dict__.setdefault("_mgpu_framewise", {})
+    key = (q.device, q.dtype, k.shape[2])
+    if key not in cache:
+        frame_t, counts = torch.unique_consecutive(times[ta:tb], return_counts=True)
+        if not torch.equal(counts, counts[:1].expand_as(counts)):
+            raise RuntimeError("TARA framewise attention needs a fixed grid of target rows per frame")
+        dt = (frame_t[:, None] - times[None, sa:sb]).abs()
+        bias = torch.zeros(frame_t.numel(), k.shape[2], device=q.device, dtype=torch.float32)
+        bias[:, sa:sb] = -(strength * (torch.relu(dt - window) / falloff).square()).clamp(max=cap)
+        cache[key] = (bias.to(q.dtype), int(counts[0]))
+    bias, rows = cache[key]
+    out = torch.empty_like(q)
+    for lo, hi in ((0, ta), (tb, q.shape[2])):   # queries outside the target video: plain attention
+        if hi > lo:
+            out[:, :, lo:hi] = F.scaled_dot_product_attention(q[:, :, lo:hi], k, v)
+    for f in range(bias.shape[0]):
+        lo = ta + f * rows
+        mask = bias[f].view(1, 1, 1, -1).expand(q.shape[0], q.shape[1], rows, -1)
+        out[:, :, lo:lo + rows] = F.scaled_dot_product_attention(q[:, :, lo:lo + rows], k, v, attn_mask=mask)
+    return out
 
 
 def install():
