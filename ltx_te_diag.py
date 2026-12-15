@@ -70,6 +70,26 @@ def _log_cache_evictions():
     caching.RAMPressureCache.ram_release = ram_release
 
 
+def _release_h3_rank(dev):
+    """Text encoder OOM next to an H3 tensor-parallel shard (long Ref2VA reference videos): drop that GPU's shard so
+    the encode can retry. The shard is re-read from the checkpoint at the next sampling run (~35-70 s)."""
+    if not (isinstance(dev, torch.device) and dev.type == "cuda"):
+        return False
+    try:
+        from . import h3_tensor_parallel as h3tp
+        if not any(tp.shards is not None and tp.shards[h3tp.DEVICES.index(dev)] is not None
+                   for tp in h3tp._INSTANCES.values()):
+            return False
+        released = h3tp.release_encoder_rank(dev)
+    except (ImportError, ValueError, RuntimeError) as e:   # no H3 TP, unknown device, or sampling in progress
+        logger.info("[MultiGPU TE] out of memory on %s; H3 shard not released (%s)", dev, e)
+        return False
+    if released:
+        logger.warning("[MultiGPU TE] out of memory on %s: released the H3 shard there and retrying the encode "
+                       "(it reloads at the next sampling run)", dev)
+    return bool(released)
+
+
 def install_te_diag():
     if os.environ.get("LTX_TE_DIAG", "1") == "0" or getattr(comfy.sd.CLIP.load_model, "_mgpu_te_diag", False):
         return
@@ -90,7 +110,12 @@ def install_te_diag():
         dev = self.patcher.load_device
         state.pop("load", None)
         disk0, t0 = _disk_read(), time.perf_counter()
-        out = orig_encode(self, *args, **kwargs)
+        try:
+            out = orig_encode(self, *args, **kwargs)
+        except torch.OutOfMemoryError:
+            if not _release_h3_rank(dev):
+                raise
+            out = orig_encode(self, *args, **kwargs)  # ponytail: one retry; a second OOM is a real one
         if isinstance(dev, torch.device) and dev.type == "cuda":
             torch.cuda.synchronize(dev)
             free = torch.cuda.mem_get_info(dev)[0] / 2**30
