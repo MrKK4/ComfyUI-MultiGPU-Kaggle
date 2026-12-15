@@ -50,8 +50,18 @@ def patch_minimax_h3_mixed_precision():
         cross_attn = kwargs.get("cross_attn", None)
         out = extra_conds(self, **{**kwargs, "cross_attn": None})
         if cross_attn is not None:
-            out["c_crossattn"] = comfy.conds.CONDRegular(self.diffusion_model.preprocess_text_embeds(
-                cross_attn.to(device=kwargs["device"], dtype=torch.float32)))
+            text = self.diffusion_model.preprocess_text_embeds(cross_attn.to(device=kwargs["device"], dtype=torch.float32))
+            out["c_crossattn"] = comfy.conds.CONDRegular(text)
+            # ComfyUI builds the packed layout only when it sees cross_attn (hidden from it above). The forward
+            # rebuilds a missing one, but TARA-H3 and other model_function_wrappers read it from the payload.
+            shapes = kwargs.get("latent_shapes", None)
+            payload = getattr(out.get("minimax_payload"), "cond", None)
+            if (isinstance(payload, dict) and "layout" not in payload and shapes is not None and len(shapes) > 1
+                    and hasattr(h3, "PackedLayout")):
+                vs = shapes[0]
+                payload["layout"] = h3.PackedLayout(
+                    text.shape[1], vs[2], (vs[3] + 1) // 2 * 2, (vs[4] + 1) // 2 * 2, shapes[1][-1],
+                    keyframes=payload.get("keyframes"), refs=payload.get("refs"))
         return out
 
     def model_forward_fp32_stream(self, x, timestep, context, *args, **kwargs):
