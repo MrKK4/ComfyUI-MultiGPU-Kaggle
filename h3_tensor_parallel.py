@@ -929,8 +929,9 @@ def attach(model, source, key):
         tp.blocks = dm.blocks  # shards stay; norms/adaln come from the freshly loaded model
     dm._mgpu_tp = tp
     for i in range(len(dm.blocks)):
-        model.set_model_patch_replace(lambda args, extra, i=i: tp.block(i, args, extra["original_block"]),
-                                      "dit", "double_block", i)
+        hook = lambda args, extra, i=i: tp.block(i, args, extra["original_block"])
+        hook._mgpu_tp = True   # tara_tp lets TARA-H3 accept these hooks
+        model.set_model_patch_replace(hook, "dit", "double_block", i)
     if not model.get_wrappers(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "mmh3_tp"):
         model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "mmh3_tp", _no_block_prefetch)
         model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "mmh3_tp",

@@ -18,6 +18,7 @@ from .kitchen_turing_fix import patch_comfy_kitchen_turing, patch_na3d_tiles_tur
 from .h3_mixed_precision import patch_minimax_h3_mixed_precision
 from .ltx_mixed_precision import patch_ltx_fp16
 from .h3_ref_cache import patch_minimax_h3_ref_cache
+from .tara_tp import install_on_node_load as install_tara_tp
 from .sam3_profile import patch_sam3_profile
 from .ltx_vae_lowmem import patch_ltx_vae_lowmem
 from .ltx_block_capture import install_block_capture
@@ -617,6 +618,7 @@ patch_na3d_tiles_turing()
 patch_minimax_h3_mixed_precision()
 patch_ltx_fp16()
 patch_minimax_h3_ref_cache()
+install_tara_tp()
 patch_sam3_profile()
 patch_ltx_vae_lowmem()
 install_block_capture()
