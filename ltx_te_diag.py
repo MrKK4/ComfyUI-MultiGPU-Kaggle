@@ -5,6 +5,7 @@ process read from disk during each (/proc/self/io read_bytes: page-cache hits do
 encoder was already on its GPU before loading and after, and free GPU memory / host RAM. That tells a disk
 re-read from a host-RAM upload from plain compute. LTX_TE_DIAG=0 turns it off.
 """
+import json
 import logging
 import os
 import re
@@ -76,26 +77,104 @@ def _requested_gib(err):
     return float(m.group(1)) if m else 2.0
 
 
+# Text-encoder memory budget. The encode's peak cannot be known before it runs (vision tokens come from the reference
+# images/videos), so every encode's real peak is measured and stored with its input size; the next encode predicts its
+# need from those, scaled to its own size, and evicts exactly that many H3 blocks (pieces) beforehand. An OOM (no
+# measurement yet, or a bad guess) frees a generous margin once, then the whole rank.
+_PEAKS_FILE = os.path.join(os.getcwd(), "mgpu_te_peaks.json")   # ComfyUI's dir: survives Start-cell restarts
+_PIX_PER_TOKEN = 6144   # Qwen-VL vision: 16x16 patch, 2x2 merge, 2 frames, 3 channels per token (size proxy only)
+_PEAKS = None
+
+
+def _input_size(args, kwargs):
+    """Text tokens + image/video elements / _PIX_PER_TOKEN in the token stream: grows like the encode's sequence."""
+    count = [0, 0]
+
+    def walk(x, depth=0):
+        if depth > 8:
+            return
+        if torch.is_tensor(x):
+            count[1] += x.numel()
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v, depth + 1)
+        elif isinstance(x, (list, tuple)):
+            if x and isinstance(x[0], (int, float)) and not isinstance(x[0], bool):
+                count[0] += 1   # a (token, weight) pair
+            else:
+                for v in x:
+                    walk(v, depth + 1)
+    walk(args[0] if args else kwargs.get("tokens"))
+    return count[0] + count[1] // _PIX_PER_TOKEN
+
+
+def _peaks():
+    global _PEAKS
+    if _PEAKS is None:
+        try:
+            with open(_PEAKS_FILE, encoding="utf-8") as f:
+                _PEAKS = json.load(f)
+        except (OSError, ValueError):
+            _PEAKS = {}
+    return _PEAKS
+
+
+def _record_peak(model, size, peak):
+    entries = _peaks().setdefault(model, [])
+    for e in entries:
+        if e[0] == size:
+            e[1] = max(e[1], peak)
+            break
+    else:
+        entries.append([size, peak])
+    try:
+        with open(_PEAKS_FILE, "w", encoding="utf-8") as f:
+            json.dump(_PEAKS, f)
+    except OSError:
+        pass
+
+
+def _predict_peak(model, size):
+    """Bytes: from the largest measured size <= size, scaled up linearly; else the smallest larger one as is."""
+    entries = sorted(_peaks().get(model, []))
+    if not entries:
+        return None
+    below = [e for e in entries if e[0] <= size]
+    if below:
+        s0, p0 = below[-1]
+        return p0 * max(1.0, size / max(s0, 1))
+    return entries[0][1]
+
+
+def _evict_to_free(dev, free_gib):
+    """Evict the fewest H3 blocks on dev until free_gib is free. Returns blocks released (0 if nothing to do)."""
+    from . import h3_tensor_parallel as h3tp
+    rank = h3tp.DEVICES.index(dev)
+    tps = [tp for tp in h3tp._INSTANCES.values() if tp.shards is not None and tp.shards[rank] is not None]
+    if not tps:
+        return 0
+    goal = [0.0, 0.0]
+    goal[rank] = free_gib
+    return sum(h3tp.evict_bundle_tp(tp, goal)[rank] for tp in tps)
+
+
+def _free_gib(dev):
+    # memory the caching allocator holds but does not use is free for the encode too
+    return (torch.cuda.mem_get_info(dev)[0] + torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)) / 2**30
+
+
 def _release_h3_rank(dev, need_gib):
-    """Text encoder OOM next to an H3 tensor-parallel shard (long Ref2VA reference videos). With need_gib: evict the
-    fewest H3 blocks (pieces) on that GPU to free that much plus 1 GiB; None: drop the whole rank. Evicted blocks
-    are re-read from the checkpoint at the next sampling run (disk-bound, ~240 MB/s)."""
+    """After a text-encoder OOM next to an H3 shard: with need_gib, evict pieces to free that much more than now;
+    None: drop the whole rank. Evicted blocks are re-read at the next sampling run (disk-bound, ~240 MB/s)."""
     if not (isinstance(dev, torch.device) and dev.type == "cuda"):
         return False
     try:
         from . import h3_tensor_parallel as h3tp
-        rank = h3tp.DEVICES.index(dev)
-        tps = [tp for tp in h3tp._INSTANCES.values() if tp.shards is not None and tp.shards[rank] is not None]
-        if not tps:
-            return False
         if need_gib is None:
             released = h3tp.release_encoder_rank(dev)
         else:
             torch.cuda.empty_cache()
-            target = torch.cuda.mem_get_info(dev)[0] / 2**30 + need_gib + 1.0
-            goal = [0.0, 0.0]
-            goal[rank] = target
-            released = sum(h3tp.evict_bundle_tp(tp, goal)[rank] for tp in tps)
+            released = _evict_to_free(dev, torch.cuda.mem_get_info(dev)[0] / 2**30 + need_gib)
     except (ImportError, ValueError, RuntimeError) as e:   # no H3 TP, unknown device, sampling, or not enough freed
         logger.info("[MultiGPU TE] out of memory on %s; H3 blocks not released (%s)", dev, e)
         return need_gib is not None and _release_h3_rank(dev, None)
@@ -104,6 +183,26 @@ def _release_h3_rank(dev, need_gib):
                        "(reloaded at the next sampling run)", dev,
                        "the whole" if need_gib is None else "%d blocks of the" % released)
     return bool(released)
+
+
+def _make_room(dev, model, size):
+    """Before the encode: evict pieces so the predicted peak (+15% +0.5 GiB) fits. Logs what it decided."""
+    peak = _predict_peak(model, size)
+    if peak is None:
+        logger.info("[MultiGPU TE] %s size %d: no measured peak yet; encoding without eviction", model, size)
+        return
+    need = peak / 2**30 * 1.15 + 0.5
+    free = _free_gib(dev)
+    if free >= need:
+        logger.info("[MultiGPU TE] %s size %d: needs ~%.2f GiB, %.2f GiB free on %s; no eviction", model, size, need, free, dev)
+        return
+    try:
+        released = _evict_to_free(dev, need)
+    except (ImportError, ValueError, RuntimeError) as e:
+        logger.info("[MultiGPU TE] could not make room on %s before the encode (%s)", dev, e)
+        return
+    logger.warning("[MultiGPU TE] %s size %d: needs ~%.2f GiB, %.2f GiB was free on %s; released %d H3 blocks first",
+                   model, size, need, free, dev, released)
 
 
 def install_te_diag():
@@ -125,22 +224,38 @@ def install_te_diag():
     def encode_from_tokens(self, *args, **kwargs):
         dev = self.patcher.load_device
         state.pop("load", None)
+        cuda = isinstance(dev, torch.device) and dev.type == "cuda"
+        model, size = type(self.cond_stage_model).__name__, _input_size(args, kwargs)
+        if cuda and os.environ.get("MMH3_TE_BUDGET", "1") != "0":
+            _make_room(dev, model, size)
+        base = [0]
+
+        def run():   # peak is measured per attempt: an eviction between attempts lowers the baseline
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(dev)
+                base[0] = torch.cuda.memory_allocated(dev)
+            return orig_encode(self, *args, **kwargs)
+
         disk0, t0 = _disk_read(), time.perf_counter()
         try:
-            out = orig_encode(self, *args, **kwargs)
+            out = run()
         except torch.OutOfMemoryError as e:
-            # first only the H3 blocks this request needs (pieces), then the whole rank
-            if not _release_h3_rank(dev, _requested_gib(e)):
+            # first a generous number of pieces (the error names only the one failed allocation), then the whole rank
+            if not _release_h3_rank(dev, max(3 * _requested_gib(e), 6.0)):
                 raise
             try:
-                out = orig_encode(self, *args, **kwargs)
+                out = run()
             except torch.OutOfMemoryError:
                 if not _release_h3_rank(dev, None):
                     raise
-                out = orig_encode(self, *args, **kwargs)
-        if isinstance(dev, torch.device) and dev.type == "cuda":
+                out = run()
+        if cuda:
             torch.cuda.synchronize(dev)
             free = torch.cuda.mem_get_info(dev)[0] / 2**30
+            peak = torch.cuda.max_memory_allocated(dev) - base[0]
+            _record_peak(model, size, peak)
+            logger.info("[MultiGPU TE] %s size %d: measured peak %.2f GiB on %s (stored for the next encode)",
+                        model, size, peak / 2**30, dev)
         else:
             free = float("nan")
         total, disk = time.perf_counter() - t0, (_disk_read() - disk0) / 2**30
