@@ -122,6 +122,13 @@ def framewise(q, k, v, plan):
         lo = ta + f * rows
         mask = bias[f].view(1, 1, 1, -1).expand(q.shape[0], q.shape[1], rows, -1)
         out[:, :, lo:lo + rows] = F.scaled_dot_product_attention(q[:, :, lo:lo + rows], k, v, attn_mask=mask)
+    seen = plan.__dict__.setdefault("_mgpu_logged", set())
+    if q.device not in seen and len(seen) < 2:   # once per GPU: where a NaN starts (inputs or this kernel)
+        seen.add(q.device)
+        stats = {n: (bool(t.isfinite().all()), float(t.float().abs().amax())) for n, t in
+                 (("q", q), ("k", k), ("v", v), ("out", out))}
+        logger.warning("[MultiGPU] TARA framewise on %s: frames=%d rows/frame=%d bias min %.2f | finite, max|x|: %s",
+                       q.device, bias.shape[0], rows, float(bias.float().min()), stats)
     return out
 
 
