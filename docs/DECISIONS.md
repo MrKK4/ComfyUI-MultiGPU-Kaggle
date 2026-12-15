@@ -2,6 +2,16 @@
 
 Newest first. One entry per decision: what, why, evidence, what it replaced. Details live in the linked docs and commits.
 
+## 2026-12-15 — Text-encoder memory budget: measure, predict, evict before the encode (branch tara-t4)
+- What: `ltx_te_diag` records every encode's real GPU peak with its input size (text tokens + reference pixels / 6144)
+  in `mgpu_te_peaks.json` (ComfyUI dir). Before an encode it predicts the need (scaled from the nearest smaller
+  measurement, +15% +0.5 GiB) and evicts exactly that many H3 pieces. A first-time OOM frees max(3x requested, 6 GiB),
+  then the whole rank. `MMH3_TE_BUDGET=0` turns the prediction off. Commit 4adbaa0.
+- Why: the OOM error only names one failed allocation; freeing "requested + 1 GiB" (15 blocks) OOMed again, dropped
+  the whole rank, encoded twice (104 s) and reloaded 50 blocks (51 s) on every 124-frame run. User asked for a
+  "know the need beforehand" method.
+- TARA attention on T4 now uses Comfy Kitchen int8 attention per frame (6a0f742): 100 -> 53 s/step at 27k tokens.
+
 ## 2026-12-15 — Text-encoder OOM beside an H3 shard: evict pieces, then retry
 - What: `ltx_te_diag.encode_from_tokens` catches `torch.OutOfMemoryError` and evicts the fewest H3 blocks on that GPU
   (`evict_bundle_tp`, free = current + requested + 1 GiB). If that is not enough, it releases the whole rank
