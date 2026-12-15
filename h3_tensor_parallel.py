@@ -43,6 +43,9 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_atte
 logger = logging.getLogger("MultiGPU")
 
 S = 64.0
+# swiglu runs on a 1/S_MLP-scaled up half: silu(gate) * up overflowed fp16 at 1/64 with TARA-H3 at low sigma
+# (exact: the int8 fc2 quantizes each row by its own max and has no bias)
+S_MLP = float(os.environ.get("MMH3_H3_MLP_SCALE", "4096"))
 HEAD = 128
 DEVICES = (torch.device("cuda:0"), torch.device("cuda:1"))
 _SHARD_CACHE = {}
@@ -268,12 +271,12 @@ def _norm_mod(x, w, eps, shift, scale, segs):
     return out
 
 
-def _gate_add(x, gate, own, got, segs):
-    """x += (own + got) * S * gate per segment: the gated residual of a row-parallel partial sum pair, in place."""
+def _gate_add(x, gate, own, got, segs, s=S):
+    """x += (own + got) * s * gate per segment: the gated residual of a row-parallel partial sum pair, in place."""
     if not TP_COMPILE:
-        return h3._mod_gate(x, gate, (own + got).float() * S, segs)
+        return h3._mod_gate(x, gate, (own + got).float() * s, segs)
     for a, b, row in segs:
-        x[a:b].add_(_fused(_GATE_DELTA, _gate_delta_eager, own[a:b], got[a:b], gate[row].to(x.dtype), S))
+        x[a:b].add_(_fused(_GATE_DELTA, _gate_delta_eager, own[a:b], got[a:b], gate[row].to(x.dtype), s))
     return x
 
 
@@ -617,10 +620,10 @@ class H3TensorParallel:
         if "mlp.fc1" in lora:
             a += _lora(h, lora["mlp.fc1"])
         _chk("fc1", [a])
-        a[..., a.shape[-1] // 2:].mul_(1.0 / S)
+        a[..., a.shape[-1] // 2:].mul_(1.0 / S_MLP)
         out = _lin(a, sh["fc2"], act="swiglu")
         if "mlp.fc2" in lora:
-            gate, up = a.chunk(2, dim=-1)  # the swiglu the int8 kernel fuses, in the same 1/S-scaled space
+            gate, up = a.chunk(2, dim=-1)  # the swiglu the int8 kernel fuses, in the same 1/S_MLP-scaled space
             out += _lora(torch.nn.functional.silu(gate).mul_(up), lora["mlp.fc2"])
         return out
 
@@ -735,7 +738,7 @@ class H3TensorParallel:
 
             def gate_then_next_qkv(r):
                 xc = xs[r][a:b]
-                _gate_add(xc, mods[r][5], own_m[j][r], got[r], csegs[j][r])
+                _gate_add(xc, mods[r][5], own_m[j][r], got[r], csegs[j][r], S_MLP)
                 _chk("mlp residual", [xc])
                 if nxt is not None:
                     nqkv[r][a:b] = self._qkv(xc, nsh[r], nmods[r][0], nmods[r][1], csegs[j][r], nlo[r])

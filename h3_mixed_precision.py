@@ -17,6 +17,7 @@ import torch
 logger = logging.getLogger("MultiGPU")
 
 S = 64.0
+S_MLP = float(os.environ.get("MMH3_H3_MLP_SCALE", "4096"))   # swiglu up half: 1/64 overflowed with TARA-H3
 
 
 def _no_bf16_gpu():
@@ -91,8 +92,8 @@ def patch_minimax_h3_mixed_precision():
 
     def mlp_forward(self, x):
         a = self.fc1(x)
-        a[..., a.shape[-1] // 2:].mul_(1.0 / S)  # swiglu = silu(gate) * up: scaling up scales the output
-        return comfy.ops.linear_input_act(self.fc2, a, "swiglu").float() * S
+        a[..., a.shape[-1] // 2:].mul_(1.0 / S_MLP)  # swiglu = silu(gate) * up: scaling up scales the output
+        return comfy.ops.linear_input_act(self.fc2, a, "swiglu").float() * S_MLP
 
     def block_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
         attention = self.attn if attention is None else attention

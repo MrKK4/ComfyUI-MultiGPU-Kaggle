@@ -122,13 +122,6 @@ def framewise(q, k, v, plan):
         lo = ta + f * rows
         mask = bias[f].view(1, 1, 1, -1).expand(q.shape[0], q.shape[1], rows, -1)
         out[:, :, lo:lo + rows] = F.scaled_dot_product_attention(q[:, :, lo:lo + rows], k, v, attn_mask=mask)
-    calls = plan.__dict__["_mgpu_calls"] = plan.__dict__.get("_mgpu_calls", 0) + 1
-    if not plan.__dict__.get("_mgpu_bad") and not bool(out.isfinite().all()):   # debug: first non-finite output
-        plan._mgpu_bad = True
-        logger.warning("[MultiGPU] TARA framewise: first non-finite output at call %d (~step %d) on %s; inputs finite q/k/v=%s, "
-                       "max|q| %.1f max|k| %.1f max|v| %.1f", calls, (calls - 1) // 100 + 1, q.device,
-                       [bool(t.isfinite().all()) for t in (q, k, v)],
-                       *[float(t.float().nan_to_num(0, 0, 0).abs().amax()) for t in (q, k, v)])
     seen = plan.__dict__.setdefault("_mgpu_logged", set())
     if q.device not in seen and len(seen) < 2:   # once per GPU: where a NaN starts (inputs or this kernel)
         seen.add(q.device)
