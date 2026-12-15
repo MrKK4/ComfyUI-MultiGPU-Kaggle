@@ -94,6 +94,42 @@ def _patch_augmented(aug):
     aug.attention = attention
 
 
+_KITCHEN_FAILED = []
+
+
+def _kitchen_framewise(q, k, v, bias, rows, ta, tb, cache):
+    """Same per-frame bias on Comfy Kitchen's INT8 attention, the kernel H3 itself uses on T4 ("Using Comfy Kitchen
+    attention"); PyTorch's fp16 mem-efficient kernel was ~4x slower there (1.3-1.6 s per call at 27k tokens).
+    int8_attention takes a [1, 1, 1, keys] float bias broadcast over queries (TARA's own Kitchen backend does this).
+    Returns None if Kitchen is missing or refuses, so the SDPA path runs instead."""
+    if _KITCHEN_FAILED or not q.is_cuda:
+        return None
+    try:
+        import comfy_kitchen as ck
+        fn = ck.int8_attention
+        kb = (q.device, "kitchen")
+        if kb not in cache:
+            cache[kb] = bias.float().contiguous()
+        fbias = cache[kb]
+        out = torch.empty_like(q)
+        for lo, hi in ((0, ta), (tb, q.shape[2])):
+            if hi > lo:
+                out[:, :, lo:hi] = fn(q[:, :, lo:hi], k, v)
+        for f in range(fbias.shape[0]):
+            lo = ta + f * rows
+            out[:, :, lo:lo + rows] = fn(q[:, :, lo:lo + rows], k, v, attn_mask=fbias[f].view(1, 1, 1, -1))
+        if kb + ("logged",) not in cache:
+            cache[kb + ("logged",)] = True
+            logger.warning("[MultiGPU] TARA framewise on %s: Comfy Kitchen int8 attention, %d frames x %d rows, finite out=%s",
+                           q.device, fbias.shape[0], rows, bool(out.isfinite().all()))
+        return out
+    except Exception as e:   # ImportError, missing op, unsupported GPU or mask layout
+        _KITCHEN_FAILED.append(True)
+        logger.warning("[MultiGPU] TARA framewise: Comfy Kitchen int8 attention unavailable (%s: %s); using PyTorch SDPA",
+                       type(e).__name__, str(e)[:200])
+        return None
+
+
 _SDPA_FALLBACK = []
 
 
@@ -132,6 +168,9 @@ def framewise(q, k, v, plan):
         bias[:, sa:sb] = -(strength * (torch.relu(dt - window) / falloff).square()).clamp(max=cap)
         cache[key] = (bias.to(q.dtype), int(counts[0]))
     bias, rows = cache[key]
+    out = _kitchen_framewise(q, k, v, bias, rows, ta, tb, cache)
+    if out is not None:
+        return out
     out = torch.empty_like(q)
     for lo, hi in ((0, ta), (tb, q.shape[2])):   # queries outside the target video: plain attention
         if hi > lo:
