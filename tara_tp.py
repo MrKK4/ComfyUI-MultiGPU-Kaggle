@@ -94,6 +94,24 @@ def _patch_augmented(aug):
     aug.attention = attention
 
 
+_SDPA_FALLBACK = []
+
+
+def _masked_sdpa(q, k, v, mask):
+    """Mem-efficient kernel only (fast on T4); log once and use any kernel if it refuses."""
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    if q.is_cuda and not _SDPA_FALLBACK:
+        try:
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        except RuntimeError as e:
+            _SDPA_FALLBACK.append(True)
+            logger.warning("[MultiGPU] TARA framewise: mem-efficient kernel refused the mask (%s); using the default "
+                           "SDPA choice (slow)", str(e)[:200])
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+
 def framewise(q, k, v, plan):
     """TARA's bias as one additive key mask per target frame, head dim unchanged.
 
@@ -118,10 +136,22 @@ def framewise(q, k, v, plan):
     for lo, hi in ((0, ta), (tb, q.shape[2])):   # queries outside the target video: plain attention
         if hi > lo:
             out[:, :, lo:hi] = F.scaled_dot_product_attention(q[:, :, lo:hi], k, v)
+    # The mem-efficient kernel wants the mask's key dim padded to 16; an unaligned mask is copied at full
+    # [heads, rows, keys] size per call or falls back to the math kernel (100 s/step at 27k tokens). Pad the keys
+    # once instead (padded keys masked out), so the broadcast [keys] mask goes to the kernel as is.
+    n = k.shape[2]
+    pad = -n % 16
+    if pad:
+        k = torch.nn.functional.pad(k, (0, 0, 0, pad))
+        v = torch.nn.functional.pad(v, (0, 0, 0, pad))
+        pk = (q.device, q.dtype, n, "pad")
+        if pk not in cache:
+            cache[pk] = torch.nn.functional.pad(bias, (0, pad), value=float("-inf"))
+        bias = cache[pk]
     for f in range(bias.shape[0]):
         lo = ta + f * rows
         mask = bias[f].view(1, 1, 1, -1).expand(q.shape[0], q.shape[1], rows, -1)
-        out[:, :, lo:lo + rows] = F.scaled_dot_product_attention(q[:, :, lo:lo + rows], k, v, attn_mask=mask)
+        out[:, :, lo:lo + rows] = _masked_sdpa(q[:, :, lo:lo + rows], k, v, mask)
     seen = plan.__dict__.setdefault("_mgpu_logged", set())
     if q.device not in seen and len(seen) < 2:   # once per GPU: where a NaN starts (inputs or this kernel)
         seen.add(q.device)
