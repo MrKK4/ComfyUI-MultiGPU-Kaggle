@@ -7,6 +7,7 @@ re-read from a host-RAM upload from plain compute. LTX_TE_DIAG=0 turns it off.
 """
 import logging
 import os
+import re
 import time
 
 import torch
@@ -70,23 +71,38 @@ def _log_cache_evictions():
     caching.RAMPressureCache.ram_release = ram_release
 
 
-def _release_h3_rank(dev):
-    """Text encoder OOM next to an H3 tensor-parallel shard (long Ref2VA reference videos): drop that GPU's shard so
-    the encode can retry. The shard is re-read from the checkpoint at the next sampling run (~35-70 s)."""
+def _requested_gib(err):
+    m = re.search(r"Requested\s*:\s*([\d.]+)\s*GiB", str(err))
+    return float(m.group(1)) if m else 2.0
+
+
+def _release_h3_rank(dev, need_gib):
+    """Text encoder OOM next to an H3 tensor-parallel shard (long Ref2VA reference videos). With need_gib: evict the
+    fewest H3 blocks (pieces) on that GPU to free that much plus 1 GiB; None: drop the whole rank. Evicted blocks
+    are re-read from the checkpoint at the next sampling run (disk-bound, ~240 MB/s)."""
     if not (isinstance(dev, torch.device) and dev.type == "cuda"):
         return False
     try:
         from . import h3_tensor_parallel as h3tp
-        if not any(tp.shards is not None and tp.shards[h3tp.DEVICES.index(dev)] is not None
-                   for tp in h3tp._INSTANCES.values()):
+        rank = h3tp.DEVICES.index(dev)
+        tps = [tp for tp in h3tp._INSTANCES.values() if tp.shards is not None and tp.shards[rank] is not None]
+        if not tps:
             return False
-        released = h3tp.release_encoder_rank(dev)
-    except (ImportError, ValueError, RuntimeError) as e:   # no H3 TP, unknown device, or sampling in progress
-        logger.info("[MultiGPU TE] out of memory on %s; H3 shard not released (%s)", dev, e)
-        return False
+        if need_gib is None:
+            released = h3tp.release_encoder_rank(dev)
+        else:
+            torch.cuda.empty_cache()
+            target = torch.cuda.mem_get_info(dev)[0] / 2**30 + need_gib + 1.0
+            goal = [0.0, 0.0]
+            goal[rank] = target
+            released = sum(h3tp.evict_bundle_tp(tp, goal)[rank] for tp in tps)
+    except (ImportError, ValueError, RuntimeError) as e:   # no H3 TP, unknown device, sampling, or not enough freed
+        logger.info("[MultiGPU TE] out of memory on %s; H3 blocks not released (%s)", dev, e)
+        return need_gib is not None and _release_h3_rank(dev, None)
     if released:
-        logger.warning("[MultiGPU TE] out of memory on %s: released the H3 shard there and retrying the encode "
-                       "(it reloads at the next sampling run)", dev)
+        logger.warning("[MultiGPU TE] out of memory on %s: released %s H3 shard there, retrying the encode "
+                       "(reloaded at the next sampling run)", dev,
+                       "the whole" if need_gib is None else "%d blocks of the" % released)
     return bool(released)
 
 
@@ -112,10 +128,16 @@ def install_te_diag():
         disk0, t0 = _disk_read(), time.perf_counter()
         try:
             out = orig_encode(self, *args, **kwargs)
-        except torch.OutOfMemoryError:
-            if not _release_h3_rank(dev):
+        except torch.OutOfMemoryError as e:
+            # first only the H3 blocks this request needs (pieces), then the whole rank
+            if not _release_h3_rank(dev, _requested_gib(e)):
                 raise
-            out = orig_encode(self, *args, **kwargs)  # ponytail: one retry; a second OOM is a real one
+            try:
+                out = orig_encode(self, *args, **kwargs)
+            except torch.OutOfMemoryError:
+                if not _release_h3_rank(dev, None):
+                    raise
+                out = orig_encode(self, *args, **kwargs)
         if isinstance(dev, torch.device) and dev.type == "cuda":
             torch.cuda.synchronize(dev)
             free = torch.cuda.mem_get_info(dev)[0] / 2**30
