@@ -278,6 +278,20 @@ def _gate_add(x, gate, own, got, segs):
 
 
 MEMDUMP = os.environ.get("MMH3_TP_MEMDUMP", "0") != "0"
+NANCHECK = os.environ.get("MMH3_TP_NANCHECK", "0") != "0"   # debug: name the first block stage that turns non-finite
+_NAN = {"block": -1, "step": 0, "done": False}
+
+
+def _chk(stage, tensors):
+    if not NANCHECK or _NAN["done"]:
+        return
+    for r, t in enumerate(tensors):
+        if t is not None and not bool(torch.isfinite(t).all()):
+            _NAN["done"] = True
+            good = t.float().nan_to_num(0, 0, 0).abs().amax()
+            logger.warning("[MultiGPU TP] NANCHECK: first non-finite at forward %d block %d stage %s rank %d "
+                           "(max finite |x| %.1f, dtype %s)", _NAN["step"], _NAN["block"], stage, r, float(good), t.dtype)
+            return
 
 
 def _memdump(shape):
@@ -602,6 +616,7 @@ class H3TensorParallel:
         a = _lin(h, sh["fc1"])
         if "mlp.fc1" in lora:
             a += _lora(h, lora["mlp.fc1"])
+        _chk("fc1", [a])
         a[..., a.shape[-1] // 2:].mul_(1.0 / S)
         out = _lin(a, sh["fc2"], act="swiglu")
         if "mlp.fc2" in lora:
@@ -639,6 +654,10 @@ class H3TensorParallel:
         if i == 0 and MEMDUMP:
             _memdump(args["img"].shape)
         blk = self.blocks[i]
+        if NANCHECK:
+            _NAN["block"] = i
+            _NAN["step"] += i == 0
+            _chk("block input", [args["img"]])
         x0 = args["img"].float()
         st = self._step_state(args["img"], args)
         x1, segs0, segs1, topts = st["x1"], args["mod_segments"], st["segs1"], args["transformer_options"]
@@ -658,7 +677,9 @@ class H3TensorParallel:
         xs, shs, mods, segs = (x0, x1), (sh0, sh1), (mods0, mods1), (segs0, segs1)
         if qkv is None:
             qkv = _per_rank(lambda r: self._qkv(xs[r], shs[r], mods[r][0], mods[r][1], segs[r], lo[r]))
+        _chk("qkv", qkv)
         os_ = _per_rank(lambda r: self._attn(qkv[r], shs[r], st["rope%d" % r], topts))
+        _chk("attention", os_)
         del qkv
         # per-token tail pipelined in row chunks: out_proj -> swap -> gate -> mlp -> swap -> gate
         n = x0.shape[0]
@@ -675,6 +696,7 @@ class H3TensorParallel:
                     out += _lora(xs_, lo[r]["attn.out_proj"])  # partial sum, same 1/S-scaled space as the shard's
                 return out
             own_a.append(_per_rank(out_proj))
+            _chk("out_proj", own_a[-1])
             sent_a.append(self.xchg.send("attn", shape, (a, b), own_a[-1]))
         del os_
         self.xchg.begin("mlp", shape)
@@ -686,8 +708,10 @@ class H3TensorParallel:
                 xc = xs[r][a:b]
                 _gate_add(xc, mods[r][2], own_a[j][r], got[r], csegs[j][r])
                 own_a[j][r] = None
+                _chk("attn residual", [xc])
                 return self._mlp(xc, shs[r], mods[r][3], mods[r][4], csegs[j][r], lo[r])
             own_m.append(_per_rank(attn_then_mlp))
+            _chk("fc2", own_m[-1])
             sent_m.append(self.xchg.send("mlp", shape, (a, b), own_m[j]))
         # Prefetch is optional: leave room for two QKV buffers, chunk work and allocator slack before attempting it.
         prefetch_need = 2 * n * 3 * sh0["inner"] * 2 + (512 << 20)
@@ -712,6 +736,7 @@ class H3TensorParallel:
             def gate_then_next_qkv(r):
                 xc = xs[r][a:b]
                 _gate_add(xc, mods[r][5], own_m[j][r], got[r], csegs[j][r])
+                _chk("mlp residual", [xc])
                 if nxt is not None:
                     nqkv[r][a:b] = self._qkv(xc, nsh[r], nmods[r][0], nmods[r][1], csegs[j][r], nlo[r])
             _per_rank(gate_then_next_qkv)
