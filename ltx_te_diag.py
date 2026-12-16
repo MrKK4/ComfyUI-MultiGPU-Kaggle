@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import time
+import traceback
 
 import torch
 
@@ -188,10 +189,15 @@ def _release_h3_rank(dev, need_gib):
 def _make_room(dev, model, size):
     """Before the encode: evict pieces so the predicted peak (+15% +0.5 GiB) fits. Logs what it decided."""
     peak = _predict_peak(model, size)
+    # The 3.40 GiB incremental peak missed dynamic weights: 5.07 GiB free still OOMed.
+    if model == "Qwen35TEModel_" and dev.index == 1 and size >= 1700:
+        peak = max(peak or 0, 7.0 * 2**30)
     if peak is None:
         logger.info("[MultiGPU TE] %s size %d: no measured peak yet; encoding without eviction", model, size)
         return
     need = peak / 2**30 * 1.15 + 0.5
+    floor = dict(_peaks().get("retry:" + model, [])).get(size, 0)
+    need = max(need, floor / 2**30)
     free = _free_gib(dev)
     if free >= need:
         logger.info("[MultiGPU TE] %s size %d: needs ~%.2f GiB, %.2f GiB free on %s; no eviction", model, size, need, free, dev)
@@ -237,18 +243,29 @@ def install_te_diag():
             return orig_encode(self, *args, **kwargs)
 
         disk0, t0 = _disk_read(), time.perf_counter()
-        try:
-            out = run()
-        except torch.OutOfMemoryError as e:
-            # first a generous number of pieces (the error names only the one failed allocation), then the whole rank
-            if not _release_h3_rank(dev, max(3 * _requested_gib(e), 6.0)):
-                raise
+        failed_free = 0
+        for attempt in range(3):
+            start_free = _free_gib(dev) if cuda else 0
             try:
                 out = run()
-            except torch.OutOfMemoryError:
-                if not _release_h3_rank(dev, None):
+                break
+            except torch.OutOfMemoryError as e:
+                if not cuda or attempt == 2:
                     raise
-                out = run()
+                requested = _requested_gib(e)
+                # Failed encoder frames can retain CUDA tensors during eviction.
+                traceback.clear_frames(e.__traceback__)
+                failed_free = max(failed_free, start_free)
+                extra = max(3 * requested, 6.0) if attempt == 0 else None
+                if not _release_h3_rank(dev, extra):
+                    raise
+        if attempt and start_free > failed_free:
+            # Never repeat a known insufficient budget for this exact input size.
+            # Keep the retry floor separate from linearly scaled activation peaks.
+            floor = min(start_free, failed_free + max(1.0, requested))
+            _record_peak("retry:" + model, size, int(floor * 2**30))
+            logger.info("[MultiGPU TE] %s size %d: failed at %.2f GiB free, succeeded at %.2f GiB; next floor %.2f GiB",
+                        model, size, failed_free, start_free, floor)
         if cuda:
             torch.cuda.synchronize(dev)
             free = torch.cuda.mem_get_info(dev)[0] / 2**30

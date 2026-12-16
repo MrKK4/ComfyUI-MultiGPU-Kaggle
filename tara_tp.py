@@ -97,6 +97,55 @@ def _patch_augmented(aug):
 _KITCHEN_FAILED = []
 
 
+def _shared_kv(ck, q, k, v, bias, rows, ta, tb, out, cache):
+    """Pack the target queries on separate 128-row tiles and share K/V within this block only."""
+    import dataclasses
+    import importlib
+    from importlib.metadata import version
+    key = (q.device, "shared_kv", rows, k.shape[2], len(bias))
+    frames = len(bias)
+    if (cache.get(key) is False or os.getenv("MMH3_TARA_SHARED_KV", "1") == "0"
+            or q.dtype != torch.float16 or q.shape[-1] != 128 or q.shape[0] != 1
+            or rows <= 0 or frames < 2 or tb-ta != frames*rows or k.shape != v.shape):
+        return False
+    try:
+        if key not in cache and (version("comfy-kitchen") != "0.2.44"
+                                 or torch.cuda.get_device_capability(q.device) != (7, 5)):
+            cache[key] = False
+            return False
+        sa = importlib.import_module("comfy_kitchen.sage_attention")
+        stride = (rows + 127) // 128 * 128
+        scales = stride // 128 * 32
+        target = q[:, :, ta:tb].unflatten(2, (frames, rows))
+        packed = torch.nn.functional.pad(target, (0, 0, 0, stride-rows)).flatten(2, 3)
+        z = ck.prequantize_int8_attention(packed, k, v, attn_mask=bias[0].view(1, 1, 1, -1))
+        del packed
+        if z.q_scale.shape != (1, q.shape[1], frames*scales):
+            raise ValueError("unexpected Q scale layout")
+        for i in range(frames):
+            x = target[:, :, i]
+            m = bias[i].view(1, 1, 1, -1)
+            mask = sa._prepare_attn_mask(sa._validate_inputs(x, k, v, m), z.attention_scale)
+            if mask.shape != z.attn_mask.shape or mask.ndim not in (3, 4):
+                raise ValueError("unexpected bias layout")
+            frame = dataclasses.replace(z, q=z.q[:, :, i*stride:i*stride+rows].contiguous(),
+                                        q_scale=z.q_scale[:, :, i*scales:(i+1)*scales].contiguous(),
+                                        attn_mask=mask)
+            y = ck.int8_attention_from_prequantized(frame)
+            if key not in cache and i in (0, frames-1):
+                if not torch.equal(y, ck.int8_attention(x, k, v, attn_mask=m)):
+                    raise ValueError("first or last frame differs from Kitchen")
+            out[:, :, ta+i*rows:ta+(i+1)*rows] = y
+        if key not in cache:
+            logger.info("[MultiGPU] TARA shared K/V on %s: %d frames, boundary outputs identical", q.device, frames)
+        cache[key] = True
+        return True
+    except Exception as exc:
+        cache[key] = False
+        logger.warning("[MultiGPU] TARA shared K/V disabled on %s, using framewise: %s", q.device, exc)
+        return False
+
+
 def _kitchen_framewise(q, k, v, bias, rows, ta, tb, cache):
     """Same per-frame bias on Comfy Kitchen's INT8 attention, the kernel H3 itself uses on T4 ("Using Comfy Kitchen
     attention"); PyTorch's fp16 mem-efficient kernel was ~4x slower there (1.3-1.6 s per call at 27k tokens).
@@ -115,6 +164,8 @@ def _kitchen_framewise(q, k, v, bias, rows, ta, tb, cache):
         for lo, hi in ((0, ta), (tb, q.shape[2])):
             if hi > lo:
                 out[:, :, lo:hi] = fn(q[:, :, lo:hi], k, v)
+        if _shared_kv(ck, q, k, v, fbias, rows, ta, tb, out, cache):
+            return out
         for f in range(fbias.shape[0]):
             lo = ta + f * rows
             out[:, :, lo:lo + rows] = fn(q[:, :, lo:lo + rows], k, v, attn_mask=fbias[f].view(1, 1, 1, -1))

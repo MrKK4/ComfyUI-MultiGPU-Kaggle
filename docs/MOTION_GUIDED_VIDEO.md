@@ -1,7 +1,7 @@
 # Motion-guided video on 2x T4 (H3 Ref2VA + TARA-H3): notes to myself
 
 Read this before touching the motion workflow, TARA, ref-video settings or the text-encoder memory path.
-Status as of 2026-12-15. Verified = seen in a Kaggle log or confirmed by the user. Everything else is marked.
+Updated 2026-12-16. Earlier timings below are historical. Verified = seen in a Kaggle log or confirmed by the user. Everything else is marked.
 Decisions with sources: `docs/DECISIONS.md`. Full audit of past chats: Comfy Remote `logs/chat_audit/` (local only).
 
 ## What the user is building
@@ -109,9 +109,17 @@ Then stop and rerun the Start cell (same key and tunnel; the PC reconnects). Rea
   `release_encoder_rank`, `install_auto_evict`) before writing new memory code.
 - Replies to the user: short, plain, no unverified claims.
 
-## Open items
-1. Verify 4adbaa0 (two 124-frame runs) and the Kitchen attention speed; then K/V prequantize.
-2. User to judge TARA motion vs mocap (never judged yet).
-3. One normal H3 run without TARA after the swiglu/fc1 change.
-4. Merge `tara-t4` into `tp-modular` only after 1-3 pass and the user agrees.
-5. Optionally install TARA-H3 in the h3te notebook setup.
+## 2026-12-16 integration status
+- The original 4.41 GiB prediction failed at 5.07 GiB free. On the 124-frame 9B
+  test, requesting 8.55 GiB freed 19-20 pieces before encoding and avoided retries.
+- Kitchen 0.2.44 on SM75 now packs K/V once per block for the target queries.
+  Both GPUs passed exact synthetic and live first/last group checks. Full renders
+  took 430.28 and 417.03 s vs 539.79 s before both changes. These are separate
+  runs. The change does not establish bitwise identity of complete videos.
+- Optional host copies restored 20 pieces in 1.24 s, 415.01 s total. Leave off
+  by default. Prefetch, sparse routing and read-ahead are excluded from this release.
+- Latest full test graph is in Comfy Remote tests/h3/H3-Auto-Run.py. The separate
+  H3-Plain-Check.py exercises the same inputs with TARA and its LoRA removed.
+- Before merging, check a normal H3 generation for black output and nonfinite
+  values, confirm motion quality with the user and obtain merge approval. The
+  model-switch patch has CPU coverage only and is a separate change.
