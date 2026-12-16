@@ -89,6 +89,66 @@ def _shard_bytes(shard):
                for t in (v if isinstance(v, tuple) else (v,)) if torch.is_tensor(t))
 
 
+def _host_budget():
+    """Linux only. Discount active file cache and leave at least 4 GiB for other work."""
+    from pathlib import Path
+    cg = Path("/sys/fs/cgroup")
+    available = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+                         if line.startswith("MemAvailable:"))) * 1024
+    stats = dict(line.split() for line in (cg/"memory.stat").read_text().splitlines())
+    clean = int(stats["file"]) - sum(int(stats.get(k, 0)) for k in ("shmem", "file_dirty", "file_writeback"))
+    reclaim = min(clean, int(stats["inactive_file"]) + int(stats["active_file"]) // 4)
+    limit = (cg/"memory.max").read_text().strip()
+    if limit != "max":
+        available = min(available, int(limit) - int((cg/"memory.current").read_text()) + reclaim)
+    events = dict(line.split() for line in (cg/"memory.events").read_text().splitlines())
+    high = sum(int(events.get(k, 0)) for k in ("high", "oom", "oom_kill"))
+    stall = next(int(line.split("total=")[1]) for line in (cg/"memory.pressure").read_text().splitlines()
+                 if line.startswith("full "))
+    return available - (4 << 30), high, stall
+
+
+def _copy_piece(piece, device):
+    def move(t):
+        return t.to(device, copy=True) if torch.is_tensor(t) else t
+    return {k: tuple(map(move, v)) if isinstance(v, tuple) else move(v) for k, v in piece.items()}
+
+
+class _ShardRanks(list):
+    """Temporary host weights belong to this exact shard generation, never to a filename."""
+    def __init__(self, ranks):
+        super().__init__(ranks)
+        self.host = {}
+        self.host_bytes = 0
+        self.pressure = None
+        self.disabled = os.environ.get("MMH3_TP_HOST_PIECES", "0") != "1"
+
+    def park_piece(self, rank, i):
+        if self.disabled:
+            return
+        piece = self[rank][i]
+        size = _shard_bytes(piece)
+        if self.host_bytes + size > 4 << 30:
+            return
+        try:
+            budget, high, stall = _host_budget()
+            if self.pressure is None:
+                self.pressure = high, stall
+            if budget < size or high > self.pressure[0] or stall - self.pressure[1] > 250000:
+                self.disabled = True
+                return
+            self.host[rank, i] = _copy_piece(piece, "cpu")
+            self.host_bytes += size
+        except (OSError, ValueError, KeyError, StopIteration, MemoryError) as exc:
+            self.disabled = True
+            logger.warning("[MultiGPU TP] host copies unavailable: %s", exc)
+        except RuntimeError as exc:
+            if "DefaultCPUAllocator" not in str(exc):
+                raise
+            self.disabled = True
+            logger.warning("[MultiGPU TP] host allocation failed, using checkpoint")
+
+
 def evict_bundle_tp(tp, free_gib_by_rank):
     """Evict whole blocks of one H3 instance, for both explicit and automatic barriers."""
     source = tp.path
@@ -120,6 +180,8 @@ def evict_bundle_tp(tp, free_gib_by_rank):
                     if all(shards[rank][i] is None for i in range(a,b)):
                         continue
                     for i in range(a,b):
+                        if isinstance(source, str) and isinstance(shards, _ShardRanks):
+                            shards.park_piece(rank, i)
                         shards[rank][i] = None
                     released[rank] += 1
                     free += piece['resident_bytes']
@@ -317,6 +379,8 @@ def _memdump(shape):
             if rank is None:
                 continue
             for blk in rank:
+                if blk is None:
+                    continue
                 for v in blk.values():
                     for t in (v if isinstance(v, tuple) else (v,)):
                         if torch.is_tensor(t):
@@ -372,7 +436,14 @@ def _load_shards_locked(path, n_blocks):
                 comfy.model_management.free_memory(int(need * count / 2 * 1.08) + (2 << 30), DEVICES[rank])
         # Build into separate lists so a failed restore cannot expose half-built ranks through the persistent cache.
         # Only the missing blocks of a rank are read again (after a partial eviction).
-        shards = [list(r) if r is not None else [None] * n_blocks for r in (cached or [None, None])]
+        shards = _ShardRanks(list(r) if r is not None else [None] * n_blocks for r in (cached or [None, None]))
+        host = getattr(cached, "host", {})
+        hits = 0
+        for (rank, index), piece in host.items():
+            if shards[rank][index] is None:
+                with torch.cuda.device(DEVICES[rank]):
+                    shards[rank][index] = _copy_piece(piece, DEVICES[rank])
+                hits += 1
         for i in range(n_blocks):
             missing = [rank for rank in range(len(DEVICES)) if shards[rank][i] is None]
             if not missing:
@@ -410,6 +481,9 @@ def _load_shards_locked(path, n_blocks):
                     }
             if i % 10 == 0:
                 logger.info(f"[MultiGPU TP] sharded block {i}/{n_blocks}")
+    if hits:
+        logger.info("[MultiGPU TP] restored %d of %d missing pieces from RAM", hits, sum(todo))
+    host.clear()
     _SHARD_CACHE[path] = shards
     logger.info('[MultiGPU TP] %d blocks ready over %s; loaded blocks per rank %s in %.2f seconds',
                 n_blocks, ', '.join(map(str, DEVICES)), todo, time.perf_counter()-started)
@@ -486,6 +560,9 @@ def release_encoder_rank(device):
             cached = _SHARD_CACHE.get(tp.path)
             if cached is not None:
                 cached[rank] = None
+                if isinstance(cached, _ShardRanks):
+                    cached.host.clear()
+                    cached.host_bytes = 0
             released += 1
     with torch.cuda.device(DEVICES[rank]):
         torch.cuda.synchronize(DEVICES[rank])
