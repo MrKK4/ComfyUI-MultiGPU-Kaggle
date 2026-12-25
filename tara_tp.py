@@ -94,6 +94,111 @@ def _patch_augmented(aug):
     aug.attention = attention
 
 
+_KITCHEN_FAILED = []
+
+
+def _shared_kv(ck, q, k, v, bias, rows, ta, tb, out, cache):
+    """Pack the target queries on separate 128-row tiles and share K/V within this block only."""
+    import dataclasses
+    import importlib
+    from importlib.metadata import version
+    key = (q.device, "shared_kv", rows, k.shape[2], len(bias))
+    frames = len(bias)
+    if (cache.get(key) is False or os.getenv("MMH3_TARA_SHARED_KV", "1") == "0"
+            or q.dtype != torch.float16 or q.shape[-1] != 128 or q.shape[0] != 1
+            or rows <= 0 or frames < 2 or tb-ta != frames*rows or k.shape != v.shape):
+        return False
+    try:
+        if key not in cache and (version("comfy-kitchen") != "0.2.44"
+                                 or torch.cuda.get_device_capability(q.device) != (7, 5)):
+            cache[key] = False
+            return False
+        sa = importlib.import_module("comfy_kitchen.sage_attention")
+        stride = (rows + 127) // 128 * 128
+        scales = stride // 128 * 32
+        target = q[:, :, ta:tb].unflatten(2, (frames, rows))
+        packed = torch.nn.functional.pad(target, (0, 0, 0, stride-rows)).flatten(2, 3)
+        z = ck.prequantize_int8_attention(packed, k, v, attn_mask=bias[0].view(1, 1, 1, -1))
+        del packed
+        if z.q_scale.shape != (1, q.shape[1], frames*scales):
+            raise ValueError("unexpected Q scale layout")
+        for i in range(frames):
+            x = target[:, :, i]
+            m = bias[i].view(1, 1, 1, -1)
+            mask = sa._prepare_attn_mask(sa._validate_inputs(x, k, v, m), z.attention_scale)
+            if mask.shape != z.attn_mask.shape or mask.ndim not in (3, 4):
+                raise ValueError("unexpected bias layout")
+            frame = dataclasses.replace(z, q=z.q[:, :, i*stride:i*stride+rows].contiguous(),
+                                        q_scale=z.q_scale[:, :, i*scales:(i+1)*scales].contiguous(),
+                                        attn_mask=mask)
+            y = ck.int8_attention_from_prequantized(frame)
+            if key not in cache and i in (0, frames-1):
+                if not torch.equal(y, ck.int8_attention(x, k, v, attn_mask=m)):
+                    raise ValueError("first or last frame differs from Kitchen")
+            out[:, :, ta+i*rows:ta+(i+1)*rows] = y
+        if key not in cache:
+            logger.info("[MultiGPU] TARA shared K/V on %s: %d frames, boundary outputs identical", q.device, frames)
+        cache[key] = True
+        return True
+    except Exception as exc:
+        cache[key] = False
+        logger.warning("[MultiGPU] TARA shared K/V disabled on %s, using framewise: %s", q.device, exc)
+        return False
+
+
+def _kitchen_framewise(q, k, v, bias, rows, ta, tb, cache):
+    """Same per-frame bias on Comfy Kitchen's INT8 attention, the kernel H3 itself uses on T4 ("Using Comfy Kitchen
+    attention"); PyTorch's fp16 mem-efficient kernel was ~4x slower there (1.3-1.6 s per call at 27k tokens).
+    int8_attention takes a [1, 1, 1, keys] float bias broadcast over queries (TARA's own Kitchen backend does this).
+    Returns None if Kitchen is missing or refuses, so the SDPA path runs instead."""
+    if _KITCHEN_FAILED or not q.is_cuda:
+        return None
+    try:
+        import comfy_kitchen as ck
+        fn = ck.int8_attention
+        kb = (q.device, "kitchen")
+        if kb not in cache:
+            cache[kb] = bias.float().contiguous()
+        fbias = cache[kb]
+        out = torch.empty_like(q)
+        for lo, hi in ((0, ta), (tb, q.shape[2])):
+            if hi > lo:
+                out[:, :, lo:hi] = fn(q[:, :, lo:hi], k, v)
+        if _shared_kv(ck, q, k, v, fbias, rows, ta, tb, out, cache):
+            return out
+        for f in range(fbias.shape[0]):
+            lo = ta + f * rows
+            out[:, :, lo:lo + rows] = fn(q[:, :, lo:lo + rows], k, v, attn_mask=fbias[f].view(1, 1, 1, -1))
+        if kb + ("logged",) not in cache:
+            cache[kb + ("logged",)] = True
+            logger.warning("[MultiGPU] TARA framewise on %s: Comfy Kitchen int8 attention, %d frames x %d rows, finite out=%s",
+                           q.device, fbias.shape[0], rows, bool(out.isfinite().all()))
+        return out
+    except Exception as e:   # ImportError, missing op, unsupported GPU or mask layout
+        _KITCHEN_FAILED.append(True)
+        logger.warning("[MultiGPU] TARA framewise: Comfy Kitchen int8 attention unavailable (%s: %s); using PyTorch SDPA",
+                       type(e).__name__, str(e)[:200])
+        return None
+
+
+_SDPA_FALLBACK = []
+
+
+def _masked_sdpa(q, k, v, mask):
+    """Mem-efficient kernel only (fast on T4); log once and use any kernel if it refuses."""
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    if q.is_cuda and not _SDPA_FALLBACK:
+        try:
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        except RuntimeError as e:
+            _SDPA_FALLBACK.append(True)
+            logger.warning("[MultiGPU] TARA framewise: mem-efficient kernel refused the mask (%s); using the default "
+                           "SDPA choice (slow)", str(e)[:200])
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+
 def framewise(q, k, v, plan):
     """TARA's bias as one additive key mask per target frame, head dim unchanged.
 
@@ -114,14 +219,29 @@ def framewise(q, k, v, plan):
         bias[:, sa:sb] = -(strength * (torch.relu(dt - window) / falloff).square()).clamp(max=cap)
         cache[key] = (bias.to(q.dtype), int(counts[0]))
     bias, rows = cache[key]
+    out = _kitchen_framewise(q, k, v, bias, rows, ta, tb, cache)
+    if out is not None:
+        return out
     out = torch.empty_like(q)
     for lo, hi in ((0, ta), (tb, q.shape[2])):   # queries outside the target video: plain attention
         if hi > lo:
             out[:, :, lo:hi] = F.scaled_dot_product_attention(q[:, :, lo:hi], k, v)
+    # The mem-efficient kernel wants the mask's key dim padded to 16; an unaligned mask is copied at full
+    # [heads, rows, keys] size per call or falls back to the math kernel (100 s/step at 27k tokens). Pad the keys
+    # once instead (padded keys masked out), so the broadcast [keys] mask goes to the kernel as is.
+    n = k.shape[2]
+    pad = -n % 16
+    if pad:
+        k = torch.nn.functional.pad(k, (0, 0, 0, pad))
+        v = torch.nn.functional.pad(v, (0, 0, 0, pad))
+        pk = (q.device, q.dtype, n, "pad")
+        if pk not in cache:
+            cache[pk] = torch.nn.functional.pad(bias, (0, pad), value=float("-inf"))
+        bias = cache[pk]
     for f in range(bias.shape[0]):
         lo = ta + f * rows
         mask = bias[f].view(1, 1, 1, -1).expand(q.shape[0], q.shape[1], rows, -1)
-        out[:, :, lo:lo + rows] = F.scaled_dot_product_attention(q[:, :, lo:lo + rows], k, v, attn_mask=mask)
+        out[:, :, lo:lo + rows] = _masked_sdpa(q[:, :, lo:lo + rows], k, v, mask)
     seen = plan.__dict__.setdefault("_mgpu_logged", set())
     if q.device not in seen and len(seen) < 2:   # once per GPU: where a NaN starts (inputs or this kernel)
         seen.add(q.device)

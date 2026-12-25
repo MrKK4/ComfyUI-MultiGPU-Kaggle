@@ -43,10 +43,17 @@ def _release_others(keep):
 
 
 def _drop(mod, key):
-    tp = mod._INSTANCES.pop(key)
+    tp = mod._INSTANCES[key]
     if hasattr(tp, "release"):
         tp.release(drop_shards=True)
+    mod._INSTANCES.pop(key)
     getattr(mod, "_SHARD_CACHE", {}).pop(tp.path, None)   # H3 caches shards by source
+    # Cloned patchers may still own this object via their sampling wrappers.
+    # A fresh shard set has no LoRA side paths and cannot be parked.
+    if hasattr(tp, "lora_applied"):
+        tp.lora_applied = None
+    if hasattr(tp, "parked"):
+        tp.parked = False
     for attr in ("gpu", "host", "shards"):
         if getattr(tp, attr, None) is not None:
             setattr(tp, attr, None)
@@ -85,9 +92,17 @@ def attach(patcher):
             continue
         tp = getattr(dm, "_mgpu_tp", None)
         key = ("auto", id(dm))
-        if tp is not None and key not in mod._INSTANCES:   # attached by a UNETLoader*TensorParallel node
-            return tp
         new = key not in mod._INSTANCES
+        if new and tp is not None:
+            # Explicit loader nodes manage their own checkpoint-backed instances.
+            # An evicted auto instance survives on the diffusion model and in
+            # existing wrapper closures. Reuse it so all clones see one owner.
+            if not isinstance(getattr(tp, "path", None), ModelWeights):
+                return tp
+            _release_others(key)
+            mod._INSTANCES[key] = tp
+            new = False
+            logger.info("[MultiGPU TP auto] %s: restoring previously released model", name)
         if new:
             _release_others(key)
             logger.info("[MultiGPU TP auto] %s (%s): both GPUs, shards from the loaded model", name, type(dm).__name__)
