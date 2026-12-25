@@ -2,6 +2,12 @@
 
 Newest first. One entry per decision: what, why, evidence, what it replaced. Details live in the linked docs and commits.
 
+## 2026-12-25 - Accept `modules` in the dynamic load-list guard
+- What: `clip_dynamic_load_list_guard.py` accepts `modules` (and later keyword arguments) in `ModelPatcherDynamic._load_list`
+  and loads only the listed modules.
+- Why: ComfyUI v0.50 passes `modules`; the old signature raised `unexpected keyword argument 'modules'` and every render failed.
+  Older releases never see the argument. No change to eviction, shards or fp16.
+
 ## 2026-12-15 — Text-encoder OOM beside an H3 shard: evict pieces, then retry
 - What: `ltx_te_diag.encode_from_tokens` catches `torch.OutOfMemoryError` and evicts the fewest H3 blocks on that GPU
   (`evict_bundle_tp`, free = current + requested + 1 GiB). If that is not enough, it releases the whole rank
